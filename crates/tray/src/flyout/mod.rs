@@ -4136,6 +4136,7 @@ mod tests {
                 },
             ],
             profiles: Vec::new(),
+            ..AppState::default()
         }
     }
 

@@ -6,12 +6,12 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 license = "GPL-3.0-only"
 repository = "https://github.com/Paragon-Tweaks/audio-lock"
 description = "Zero-overhead Windows audio device lock, mic-mute tray utility, and profile manager"
-rust-version = "1.85"
+rust-version = "1.88"
 
 [workspace.dependencies]
 serde = { version = "1", features = ["derive"] }

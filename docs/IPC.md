@@ -70,6 +70,20 @@ Every valid connection receives one `\n`-terminated JSON value:
          "default_input_id": "{0.0.1.00000000}.{...}",
          "comms_input_id": "{0.0.1.00000000}.{...}"
        },
+       "role_identities": {
+         "default_output": {
+           "flow": "Output",
+           "name": "Headphones",
+           "subtitle": "USB Audio DAC"
+         },
+         "comms_output": {
+           "flow": "Output",
+           "name": "Headphones",
+           "subtitle": "USB Audio DAC"
+         },
+         "default_input": null,
+         "comms_input": null
+       },
        "devices": [
          {
            "id": "{0.0.0.00000000}.{...}",
@@ -87,6 +101,18 @@ Every valid connection receives one `\n`-terminated JSON value:
              "previous_spatial_format": null
            },
            "previous_enhancements": null,
+           "listen": null
+         }
+       ],
+       "remembered_devices": [
+         {
+           "id": "{0.0.0.00000000}.{...}",
+           "flow": "Output",
+           "name": "Headphones",
+           "subtitle": "USB Audio DAC",
+           "pinned": true,
+           "previous_enhancements": null,
+           "previous_spatial_format": null,
            "listen": null
          }
        ],

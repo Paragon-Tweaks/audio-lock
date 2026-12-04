@@ -1,6 +1,6 @@
 use crate::model::{
     AppState, AudioDevice, AudioProfile, DeviceFlow, DeviceSnapshot, EnhancementsState, ListenConfig,
-    RightClickAction, RoleAssignments, ThemeMode,
+    RightClickAction, RoleAssignments, RoleIdentities, ThemeMode,
 };
 
 pub fn default_mock_state() -> AppState {
@@ -272,7 +272,9 @@ pub fn default_mock_state() -> AppState {
         auto_disable_unused_devices: false,
         active_profile_id: Some("gaming".into()),
         roles: gaming_roles.clone(),
+        role_identities: RoleIdentities::default(),
         devices,
+        remembered_devices: Vec::new(),
         profiles: vec![
             AudioProfile {
                 id: "gaming".into(),

@@ -85,6 +85,7 @@ pub enum IpcRequest {
     QuitDaemon,
 }
 
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum IpcResponse {
     State(AppState),

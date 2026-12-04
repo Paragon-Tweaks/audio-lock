@@ -105,6 +105,110 @@ pub struct RoleAssignments {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeviceIdentity {
+    pub flow: DeviceFlow,
+    pub name: String,
+    pub subtitle: String,
+}
+
+impl DeviceIdentity {
+    pub fn from_device(device: &AudioDevice) -> Self {
+        Self {
+            flow: device.flow,
+            name: device.name.clone(),
+            subtitle: device.subtitle.clone(),
+        }
+    }
+
+    pub fn matches_device_exact(&self, device: &AudioDevice) -> bool {
+        identities_match_exact(
+            self.flow,
+            &self.name,
+            &self.subtitle,
+            device.flow,
+            &device.name,
+            &device.subtitle,
+        )
+    }
+
+    pub fn matches_device_normalized(&self, device: &AudioDevice) -> bool {
+        identities_match_normalized(
+            self.flow,
+            &self.name,
+            &self.subtitle,
+            device.flow,
+            &device.name,
+            &device.subtitle,
+        )
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct RoleIdentities {
+    #[serde(default)]
+    pub default_output: Option<DeviceIdentity>,
+    #[serde(default)]
+    pub comms_output: Option<DeviceIdentity>,
+    #[serde(default)]
+    pub default_input: Option<DeviceIdentity>,
+    #[serde(default)]
+    pub comms_input: Option<DeviceIdentity>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RememberedDevice {
+    pub id: String,
+    pub flow: DeviceFlow,
+    pub name: String,
+    pub subtitle: String,
+    #[serde(default)]
+    pub pinned: bool,
+    #[serde(default)]
+    pub previous_enhancements: Option<EnhancementsState>,
+    #[serde(default)]
+    pub previous_spatial_format: Option<String>,
+    #[serde(default)]
+    pub listen: Option<ListenConfig>,
+}
+
+impl RememberedDevice {
+    pub fn from_device(device: &AudioDevice) -> Self {
+        Self {
+            id: device.id.clone(),
+            flow: device.flow,
+            name: device.name.clone(),
+            subtitle: device.subtitle.clone(),
+            pinned: device.pinned,
+            previous_enhancements: device.previous_enhancements.clone(),
+            previous_spatial_format: device.enhancements.previous_spatial_format.clone(),
+            listen: device.listen.clone(),
+        }
+    }
+
+    pub fn matches_device_exact(&self, device: &AudioDevice) -> bool {
+        identities_match_exact(
+            self.flow,
+            &self.name,
+            &self.subtitle,
+            device.flow,
+            &device.name,
+            &device.subtitle,
+        )
+    }
+
+    pub fn matches_device_normalized(&self, device: &AudioDevice) -> bool {
+        identities_match_normalized(
+            self.flow,
+            &self.name,
+            &self.subtitle,
+            device.flow,
+            &device.name,
+            &device.subtitle,
+        )
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AudioProfile {
     pub id: String,
     pub name: String,
@@ -132,7 +236,11 @@ pub struct AppState {
     pub auto_disable_unused_devices: bool,
     pub active_profile_id: Option<String>,
     pub roles: RoleAssignments,
+    #[serde(default)]
+    pub role_identities: RoleIdentities,
     pub devices: Vec<AudioDevice>,
+    #[serde(default)]
+    pub remembered_devices: Vec<RememberedDevice>,
     pub profiles: Vec<AudioProfile>,
 }
 
@@ -154,7 +262,9 @@ impl Default for AppState {
             auto_disable_unused_devices: false,
             active_profile_id: None,
             roles: RoleAssignments::default(),
+            role_identities: RoleIdentities::default(),
             devices: Vec::new(),
+            remembered_devices: Vec::new(),
             profiles: Vec::new(),
         }
     }
@@ -229,84 +339,173 @@ impl AppState {
         mut live_devices: Vec<AudioDevice>,
         live_roles: RoleAssignments,
     ) {
+        // Step A: Capture existing state (including upgraded v0.1.0 entries) before replacing self.devices.
+        self.sync_memory_from_current_state();
+        let prev_devices = std::mem::take(&mut self.devices);
+        let has_real_devices = live_devices.iter().any(|d| d.id.starts_with('{'));
+
+        // Restore cached volume/mute for disabled devices on exact ID match.
         for device in &mut live_devices {
-            if let Some(existing) = self.device(&device.id) {
-                device.pinned = existing.pinned;
-                device.previous_enhancements = existing.previous_enhancements.clone();
-                if device.enhancements.previous_spatial_format.is_none() {
-                    device.enhancements.previous_spatial_format =
-                        existing.enhancements.previous_spatial_format.clone();
-                }
-                if device.disabled {
-                    device.volume = existing.volume;
-                    device.muted = existing.muted;
-                }
-                if let (Some(existing_listen), Some(live_listen)) =
-                    (existing.listen.as_ref(), device.listen.as_mut())
-                {
-                    if live_listen.enabled {
-                        if existing_listen.target_device_id.as_deref()
-                            == Some(LISTEN_TARGET_COMMS_OUTPUT)
-                            && !self.roles.comms_output_id.is_empty()
-                            && live_listen.target_device_id.as_deref()
-                                == Some(self.roles.comms_output_id.as_str())
-                        {
-                            live_listen.target_device_id =
-                                Some(LISTEN_TARGET_COMMS_OUTPUT.to_string());
-                        }
-                    } else if matches!(
-                        existing_listen.target_device_id.as_deref(),
-                        Some(LISTEN_TARGET_DEFAULT_OUTPUT | LISTEN_TARGET_COMMS_OUTPUT)
-                    ) {
-                        live_listen.target_device_id = existing_listen.target_device_id.clone();
-                    } else if existing_listen.enabled && existing_listen.target_device_id.is_none()
-                    {
-                        live_listen.target_device_id = None;
-                    }
-                }
+            if device.disabled
+                && let Some(prev) = prev_devices.iter().find(|d| d.id == device.id)
+            {
+                device.volume = prev.volume;
+                device.muted = prev.muted;
             }
         }
 
+        // Step B: Match live devices against remembered_devices in 3 prioritized passes.
+        let mut matched_live = vec![false; live_devices.len()];
+        let mut matched_mem = vec![false; self.remembered_devices.len()];
+        let mut id_remaps: Vec<(String, String)> = Vec::new();
+        let comms_output_id = self.roles.comms_output_id.clone();
+
+        // Pass 1: Exact ID match.
+        for (li, device) in live_devices.iter_mut().enumerate() {
+            if let Some((mi, mem)) = self
+                .remembered_devices
+                .iter_mut()
+                .enumerate()
+                .find(|(mi, m)| !matched_mem[*mi] && m.id == device.id && m.flow == device.flow)
+            {
+                apply_remembered_metadata(device, mem, &comms_output_id);
+                matched_live[li] = true;
+                matched_mem[mi] = true;
+            }
+        }
+
+        // Pass 2: Exact (flow, name, subtitle) match when mem.id is absent from live_devices.
+        for (mi, mem) in self.remembered_devices.iter_mut().enumerate() {
+            if matched_mem[mi]
+                || mem.id.is_empty()
+                || (has_real_devices && !mem.id.starts_with('{'))
+                || live_devices.iter().any(|d| d.id == mem.id)
+            {
+                continue;
+            }
+            if let Some((li, device)) = live_devices
+                .iter_mut()
+                .enumerate()
+                .find(|(li, d)| !matched_live[*li] && mem.matches_device_exact(d))
+            {
+                let old_id = mem.id.clone();
+                apply_remembered_metadata(device, mem, &comms_output_id);
+                push_id_remap(&mut id_remaps, old_id, device.id.clone());
+                matched_live[li] = true;
+                matched_mem[mi] = true;
+            }
+        }
+
+        // Pass 3: Normalized USB-prefix (flow, name, subtitle) match when mem.id is absent from live_devices.
+        for (mi, mem) in self.remembered_devices.iter_mut().enumerate() {
+            if matched_mem[mi]
+                || mem.id.is_empty()
+                || (has_real_devices && !mem.id.starts_with('{'))
+                || live_devices.iter().any(|d| d.id == mem.id)
+            {
+                continue;
+            }
+            if let Some((li, device)) = live_devices
+                .iter_mut()
+                .enumerate()
+                .find(|(li, d)| !matched_live[*li] && mem.matches_device_normalized(d))
+            {
+                let old_id = mem.id.clone();
+                apply_remembered_metadata(device, mem, &comms_output_id);
+                push_id_remap(&mut id_remaps, old_id, device.id.clone());
+                matched_live[li] = true;
+                matched_mem[mi] = true;
+            }
+        }
+
+        // Step C: Replace live device list.
         self.devices = live_devices;
-        let has_real_devices = self.devices.iter().any(|d| d.id.starts_with('{'));
+
+        // Step D: Reconcile all 4 roles with ID-first, remap, then identity fallback.
+        let prev_roles = self.roles.clone();
+        let prev_identities = self.role_identities.clone();
+
+        let (default_output_id, default_output_ident) = self.reconcile_role_with_identity(
+            DeviceFlow::Output,
+            &prev_roles.default_output_id,
+            prev_identities.default_output.as_ref(),
+            &live_roles.default_output_id,
+            &mut id_remaps,
+        );
+        let (comms_output_id, comms_output_ident) = self.reconcile_role_with_identity(
+            DeviceFlow::Output,
+            &prev_roles.comms_output_id,
+            prev_identities.comms_output.as_ref(),
+            &live_roles.comms_output_id,
+            &mut id_remaps,
+        );
+        let (default_input_id, default_input_ident) = self.reconcile_role_with_identity(
+            DeviceFlow::Input,
+            &prev_roles.default_input_id,
+            prev_identities.default_input.as_ref(),
+            &live_roles.default_input_id,
+            &mut id_remaps,
+        );
+        let (comms_input_id, comms_input_ident) = self.reconcile_role_with_identity(
+            DeviceFlow::Input,
+            &prev_roles.comms_input_id,
+            prev_identities.comms_input.as_ref(),
+            &live_roles.comms_input_id,
+            &mut id_remaps,
+        );
 
         self.roles = RoleAssignments {
-            default_output_id: self.reconcile_role(
-                DeviceFlow::Output,
-                &self.roles.default_output_id,
-                &live_roles.default_output_id,
-                has_real_devices,
-            ),
-            comms_output_id: self.reconcile_role(
-                DeviceFlow::Output,
-                &self.roles.comms_output_id,
-                &live_roles.comms_output_id,
-                has_real_devices,
-            ),
-            default_input_id: self.reconcile_role(
-                DeviceFlow::Input,
-                &self.roles.default_input_id,
-                &live_roles.default_input_id,
-                has_real_devices,
-            ),
-            comms_input_id: self.reconcile_role(
-                DeviceFlow::Input,
-                &self.roles.comms_input_id,
-                &live_roles.comms_input_id,
-                has_real_devices,
-            ),
+            default_output_id,
+            comms_output_id,
+            default_input_id,
+            comms_input_id,
         };
+        self.role_identities = RoleIdentities {
+            default_output: default_output_ident,
+            comms_output: comms_output_ident,
+            default_input: default_input_ident,
+            comms_input: comms_input_ident,
+        };
+
+        // Step E: Unify comms roles & identities when separate_comms_role is disabled.
         if !self.separate_comms_role {
             self.unify_comms_roles();
         }
 
-        if has_real_devices
-            && !self.profiles.is_empty()
-            && self.profiles.iter().all(is_mock_only_profile)
-        {
-            self.profiles.clear();
-            self.active_profile_id = None;
+        // Step F: Remap changed device IDs across profiles, devices, and remembered_devices.
+        if !id_remaps.is_empty() {
+            for profile in &mut self.profiles {
+                remap_id_in_place(&mut profile.roles.default_output_id, &id_remaps);
+                remap_id_in_place(&mut profile.roles.comms_output_id, &id_remaps);
+                remap_id_in_place(&mut profile.roles.default_input_id, &id_remaps);
+                remap_id_in_place(&mut profile.roles.comms_input_id, &id_remaps);
+                for snapshot in &mut profile.device_settings {
+                    remap_id_in_place(&mut snapshot.device_id, &id_remaps);
+                    remap_listen_target(&mut snapshot.listen, &id_remaps);
+                }
+            }
+            for device in &mut self.devices {
+                remap_listen_target(&mut device.listen, &id_remaps);
+            }
+            for mem in &mut self.remembered_devices {
+                remap_listen_target(&mut mem.listen, &id_remaps);
+            }
         }
+
+        for device in &self.devices {
+            sync_remembered_device_entry(&mut self.remembered_devices, device, &self.roles);
+        }
+
+        if has_real_devices {
+            self.remembered_devices
+                .retain(|mem| !is_mock_device_id(&mem.id));
+            if !self.profiles.is_empty() && self.profiles.iter().all(is_mock_only_profile) {
+                self.profiles.clear();
+                self.active_profile_id = None;
+            }
+        }
+
+        dedup_remembered_devices(&mut self.remembered_devices);
     }
 
     pub fn set_device_audio_state(&mut self, device_id: &str, volume: u8, muted: bool) -> bool {
@@ -405,6 +604,7 @@ impl AppState {
         if let Some(device) = self.device_mut(device_id) {
             device.disabled = false;
         }
+        self.sync_role_identities_from_devices();
         if self.auto_disable_unused_devices {
             self.sync_auto_disabled_flags();
         }
@@ -421,6 +621,7 @@ impl AppState {
         if let Some(device) = self.device_mut(device_id) {
             device.disabled = false;
         }
+        self.sync_role_identities_from_devices();
         if self.auto_disable_unused_devices {
             self.sync_auto_disabled_flags();
         }
@@ -472,6 +673,7 @@ impl AppState {
         if let Some(device) = self.device_mut(device_id) {
             device.pinned = !device.pinned;
         }
+        self.sync_remembered_device_by_id(device_id);
         if self.auto_disable_unused_devices {
             self.sync_auto_disabled_flags();
         }
@@ -481,6 +683,7 @@ impl AppState {
         if let Some(device) = self.device_mut(device_id) {
             device.pinned = pinned;
         }
+        self.sync_remembered_device_by_id(device_id);
         if self.auto_disable_unused_devices {
             self.sync_auto_disabled_flags();
         }
@@ -571,6 +774,7 @@ impl AppState {
                     }
                 }
             }
+            self.sync_role_identities_from_devices();
         } else if let Some(device) = self.device_mut(device_id) {
             device.disabled = false;
         }
@@ -681,7 +885,37 @@ impl AppState {
             return false;
         };
 
+        let prev_roles = self.roles.clone();
         self.roles = profile.roles;
+        if !self.separate_comms_role {
+            self.unify_comms_roles();
+        }
+        self.role_identities = RoleIdentities {
+            default_output: self.resolve_identity_for_role(
+                DeviceFlow::Output,
+                &self.roles.default_output_id,
+                &prev_roles.default_output_id,
+                self.role_identities.default_output.as_ref(),
+            ),
+            comms_output: self.resolve_identity_for_role(
+                DeviceFlow::Output,
+                &self.roles.comms_output_id,
+                &prev_roles.comms_output_id,
+                self.role_identities.comms_output.as_ref(),
+            ),
+            default_input: self.resolve_identity_for_role(
+                DeviceFlow::Input,
+                &self.roles.default_input_id,
+                &prev_roles.default_input_id,
+                self.role_identities.default_input.as_ref(),
+            ),
+            comms_input: self.resolve_identity_for_role(
+                DeviceFlow::Input,
+                &self.roles.comms_input_id,
+                &prev_roles.comms_input_id,
+                self.role_identities.comms_input.as_ref(),
+            ),
+        };
         if !self.separate_comms_role {
             self.unify_comms_roles();
         }
@@ -804,38 +1038,170 @@ impl AppState {
     fn unify_comms_roles(&mut self) {
         self.roles.comms_output_id = self.roles.default_output_id.clone();
         self.roles.comms_input_id = self.roles.default_input_id.clone();
+        self.role_identities.comms_output = self.role_identities.default_output.clone();
+        self.role_identities.comms_input = self.role_identities.default_input.clone();
     }
 
-    fn reconcile_role(
+    fn sync_memory_from_current_state(&mut self) {
+        for device in &self.devices {
+            sync_remembered_device_entry(&mut self.remembered_devices, device, &self.roles);
+        }
+        self.sync_role_identities_from_devices();
+    }
+
+    fn sync_remembered_device_by_id(&mut self, device_id: &str) {
+        if let Some(device) = self.devices.iter().find(|d| d.id == device_id) {
+            sync_remembered_device_entry(&mut self.remembered_devices, device, &self.roles);
+        }
+    }
+
+    fn sync_role_identities_from_devices(&mut self) {
+        if let Some(dev) = self
+            .devices
+            .iter()
+            .find(|d| d.id == self.roles.default_output_id && d.flow == DeviceFlow::Output)
+        {
+            self.role_identities.default_output = Some(DeviceIdentity::from_device(dev));
+        }
+        if let Some(dev) = self
+            .devices
+            .iter()
+            .find(|d| d.id == self.roles.comms_output_id && d.flow == DeviceFlow::Output)
+        {
+            self.role_identities.comms_output = Some(DeviceIdentity::from_device(dev));
+        }
+        if let Some(dev) = self
+            .devices
+            .iter()
+            .find(|d| d.id == self.roles.default_input_id && d.flow == DeviceFlow::Input)
+        {
+            self.role_identities.default_input = Some(DeviceIdentity::from_device(dev));
+        }
+        if let Some(dev) = self
+            .devices
+            .iter()
+            .find(|d| d.id == self.roles.comms_input_id && d.flow == DeviceFlow::Input)
+        {
+            self.role_identities.comms_input = Some(DeviceIdentity::from_device(dev));
+        }
+    }
+
+    fn resolve_identity_for_role(
+        &self,
+        flow: DeviceFlow,
+        new_id: &str,
+        prev_id: &str,
+        prev_identity: Option<&DeviceIdentity>,
+    ) -> Option<DeviceIdentity> {
+        if let Some(dev) = self
+            .devices
+            .iter()
+            .find(|d| d.id == new_id && d.flow == flow)
+        {
+            return Some(DeviceIdentity::from_device(dev));
+        }
+        if let Some(mem) = self
+            .remembered_devices
+            .iter()
+            .find(|m| m.id == new_id && m.flow == flow)
+        {
+            return Some(DeviceIdentity {
+                flow: mem.flow,
+                name: mem.name.clone(),
+                subtitle: mem.subtitle.clone(),
+            });
+        }
+        if new_id == prev_id {
+            prev_identity.cloned()
+        } else {
+            None
+        }
+    }
+
+    fn reconcile_role_with_identity(
         &self,
         flow: DeviceFlow,
         stored_id: &str,
+        stored_identity: Option<&DeviceIdentity>,
         live_id: &str,
-        has_real_devices: bool,
-    ) -> String {
-        if self.lock_enabled && !stored_id.is_empty() {
-            let is_legacy_mock = !stored_id.starts_with('{') && has_real_devices;
-            if !is_legacy_mock {
-                match self
+        id_remaps: &mut Vec<(String, String)>,
+    ) -> (String, Option<DeviceIdentity>) {
+        let has_real_devices = self.devices.iter().any(|d| d.id.starts_with('{'));
+        let is_legacy_mock =
+            !stored_id.is_empty() && !stored_id.starts_with('{') && has_real_devices;
+
+        if self.lock_enabled && !is_legacy_mock {
+            // 1. Exact ID match in live devices (matching flow, not disabled).
+            if !stored_id.is_empty()
+                && let Some(device) = self
                     .devices
                     .iter()
-                    .find(|d| d.id == stored_id && d.flow == flow)
-                {
-                    Some(device) if !device.disabled => return stored_id.to_string(),
-                    Some(_) => {}
-                    None if stored_id.starts_with('{') => return stored_id.to_string(),
-                    None => {}
+                    .find(|d| d.id == stored_id && d.flow == flow && !d.disabled)
+            {
+                return (device.id.clone(), Some(DeviceIdentity::from_device(device)));
+            }
+
+            // 2. Remapped ID from remembered_devices match.
+            if !stored_id.is_empty()
+                && let Some((_, new_id)) = id_remaps.iter().find(|(old, _)| old == stored_id)
+                && let Some(device) = self
+                    .devices
+                    .iter()
+                    .find(|d| d.id == *new_id && d.flow == flow && !d.disabled)
+            {
+                return (device.id.clone(), Some(DeviceIdentity::from_device(device)));
+            }
+
+            // 3. Identity fallback (exact first, then normalized USB-prefix match).
+            if let Some(ident) = stored_identity
+                && ident.flow == flow
+            {
+                let matched = self
+                    .devices
+                    .iter()
+                    .find(|d| !d.disabled && ident.matches_device_exact(d))
+                    .or_else(|| {
+                        self.devices
+                            .iter()
+                            .find(|d| !d.disabled && ident.matches_device_normalized(d))
+                    });
+                if let Some(device) = matched {
+                    push_id_remap(id_remaps, stored_id.to_string(), device.id.clone());
+                    return (device.id.clone(), Some(DeviceIdentity::from_device(device)));
+                }
+            }
+
+            // 4. Preserve unplugged real device lock & identity while waiting for replug.
+            if stored_id.starts_with('{') {
+                let is_present_disabled = self
+                    .devices
+                    .iter()
+                    .any(|d| d.id == stored_id && d.flow == flow && d.disabled);
+                if !is_present_disabled {
+                    return (stored_id.to_string(), stored_identity.cloned());
                 }
             }
         }
-        if !live_id.is_empty() {
-            return live_id.to_string();
+
+        // 5. Fallback to live_role_id (if valid with matching flow) or first enabled device.
+        if !live_id.is_empty()
+            && let Some(device) = self
+                .devices
+                .iter()
+                .find(|d| d.id == live_id && d.flow == flow)
+        {
+            return (device.id.clone(), Some(DeviceIdentity::from_device(device)));
         }
-        self.devices_for(flow)
+
+        if let Some(device) = self
+            .devices_for(flow)
             .find(|d| !d.disabled)
             .or_else(|| self.devices_for(flow).next())
-            .map(|d| d.id.clone())
-            .unwrap_or_default()
+        {
+            return (device.id.clone(), Some(DeviceIdentity::from_device(device)));
+        }
+
+        (String::new(), None)
     }
 
     fn device_mut(&mut self, device_id: &str) -> Option<&mut AudioDevice> {
@@ -884,6 +1250,173 @@ impl AppState {
             suffix += 1;
         }
     }
+}
+
+pub fn strip_usb_instance_prefix(s: &str) -> &str {
+    let trimmed = s.trim();
+    let bytes = trimmed.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        i += 1;
+    }
+    if i > 0 && i < bytes.len() && bytes[i] == b'-' {
+        let rest = &trimmed[i + 1..];
+        let after_ws = rest.trim_start();
+        if after_ws.len() < rest.len() && !after_ws.is_empty() {
+            return after_ws;
+        }
+    }
+    trimmed
+}
+
+fn identities_match_exact(
+    flow_a: DeviceFlow,
+    name_a: &str,
+    subtitle_a: &str,
+    flow_b: DeviceFlow,
+    name_b: &str,
+    subtitle_b: &str,
+) -> bool {
+    let name_a = name_a.trim();
+    let subtitle_a = subtitle_a.trim();
+    if name_a.is_empty() && subtitle_a.is_empty() {
+        return false;
+    }
+    flow_a == flow_b
+        && name_a.eq_ignore_ascii_case(name_b.trim())
+        && subtitle_a.eq_ignore_ascii_case(subtitle_b.trim())
+}
+
+fn identities_match_normalized(
+    flow_a: DeviceFlow,
+    name_a: &str,
+    subtitle_a: &str,
+    flow_b: DeviceFlow,
+    name_b: &str,
+    subtitle_b: &str,
+) -> bool {
+    let norm_name_a = strip_usb_instance_prefix(name_a);
+    let norm_subtitle_a = strip_usb_instance_prefix(subtitle_a);
+    if norm_name_a.is_empty() && norm_subtitle_a.is_empty() {
+        return false;
+    }
+    flow_a == flow_b
+        && norm_name_a.eq_ignore_ascii_case(strip_usb_instance_prefix(name_b))
+        && norm_subtitle_a.eq_ignore_ascii_case(strip_usb_instance_prefix(subtitle_b))
+}
+
+fn should_remember_device(device: &AudioDevice, roles: &RoleAssignments) -> bool {
+    if device.pinned
+        || device.previous_enhancements.is_some()
+        || device.enhancements.previous_spatial_format.is_some()
+        || device
+            .listen
+            .as_ref()
+            .is_some_and(|l| l.enabled || l.target_device_id.is_some())
+    {
+        return true;
+    }
+    if device.id.is_empty() {
+        return false;
+    }
+    match device.flow {
+        DeviceFlow::Output => {
+            device.id == roles.default_output_id || device.id == roles.comms_output_id
+        }
+        DeviceFlow::Input => {
+            device.id == roles.default_input_id || device.id == roles.comms_input_id
+        }
+    }
+}
+
+fn sync_remembered_device_entry(
+    remembered: &mut Vec<RememberedDevice>,
+    device: &AudioDevice,
+    roles: &RoleAssignments,
+) {
+    if should_remember_device(device, roles) {
+        let entry = RememberedDevice::from_device(device);
+        if let Some(existing) = remembered.iter_mut().find(|m| m.id == device.id) {
+            *existing = entry;
+        } else {
+            remembered.push(entry);
+        }
+    } else {
+        remembered.retain(|m| m.id != device.id);
+    }
+}
+
+fn apply_remembered_metadata(
+    device: &mut AudioDevice,
+    mem: &mut RememberedDevice,
+    comms_output_id: &str,
+) {
+    device.pinned = mem.pinned;
+    device.previous_enhancements = mem.previous_enhancements.clone();
+    if device.enhancements.previous_spatial_format.is_none() {
+        device.enhancements.previous_spatial_format = mem.previous_spatial_format.clone();
+    }
+    if let (Some(existing_listen), Some(live_listen)) =
+        (mem.listen.as_ref(), device.listen.as_mut())
+    {
+        if live_listen.enabled {
+            if existing_listen.target_device_id.as_deref() == Some(LISTEN_TARGET_COMMS_OUTPUT)
+                && !comms_output_id.is_empty()
+                && live_listen.target_device_id.as_deref() == Some(comms_output_id)
+            {
+                live_listen.target_device_id = Some(LISTEN_TARGET_COMMS_OUTPUT.to_string());
+            }
+        } else if matches!(
+            existing_listen.target_device_id.as_deref(),
+            Some(LISTEN_TARGET_DEFAULT_OUTPUT | LISTEN_TARGET_COMMS_OUTPUT)
+        ) {
+            live_listen.target_device_id = existing_listen.target_device_id.clone();
+        } else if existing_listen.enabled && existing_listen.target_device_id.is_none() {
+            live_listen.target_device_id = None;
+        }
+    }
+
+    mem.id = device.id.clone();
+    mem.flow = device.flow;
+    mem.name = device.name.clone();
+    mem.subtitle = device.subtitle.clone();
+    mem.previous_spatial_format = device.enhancements.previous_spatial_format.clone();
+    mem.listen = device.listen.clone();
+}
+
+fn push_id_remap(id_remaps: &mut Vec<(String, String)>, old_id: String, new_id: String) {
+    if old_id.is_empty() || new_id.is_empty() || old_id == new_id {
+        return;
+    }
+    if !id_remaps.iter().any(|(old, _)| old == &old_id) {
+        id_remaps.push((old_id, new_id));
+    }
+}
+
+fn remap_id_in_place(id: &mut String, id_remaps: &[(String, String)]) {
+    if let Some((_, new_id)) = id_remaps.iter().find(|(old, _)| old == id) {
+        *id = new_id.clone();
+    }
+}
+
+fn remap_listen_target(listen: &mut Option<ListenConfig>, id_remaps: &[(String, String)]) {
+    if let Some(listen_cfg) = listen.as_mut()
+        && let Some(target) = listen_cfg.target_device_id.as_mut()
+    {
+        remap_id_in_place(target, id_remaps);
+    }
+}
+
+fn dedup_remembered_devices(remembered: &mut Vec<RememberedDevice>) {
+    let mut seen_ids: Vec<String> = Vec::with_capacity(remembered.len());
+    remembered.retain(|mem| {
+        if seen_ids.iter().any(|id| id == &mem.id) {
+            false
+        } else {
+            seen_ids.push(mem.id.clone());
+            true
+        }
+    });
 }
 
 fn disable_enhancements_preserving_undo(device: &mut AudioDevice) {

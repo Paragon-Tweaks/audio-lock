@@ -328,6 +328,7 @@ struct AudioWorker {
     suppress_auto_enforce_until: Option<Instant>,
     topology_due: Option<Instant>,
     enforce_due: Option<Instant>,
+    unused_enforce_due: Option<Instant>,
     save_due: Option<Instant>,
     trim_due: Option<Instant>,
 }
@@ -467,6 +468,7 @@ impl AudioWorker {
             suppress_auto_enforce_until: None,
             topology_due: None,
             enforce_due: None,
+            unused_enforce_due: None,
             save_due: None,
             trim_due: None,
         })
@@ -476,6 +478,7 @@ impl AudioWorker {
         earliest_deadline([
             self.topology_due,
             self.enforce_due,
+            self.unused_enforce_due,
             self.save_due,
             self.trim_due,
         ])
@@ -487,6 +490,13 @@ impl AudioWorker {
 
     fn schedule_enforce(&mut self, when: Instant) {
         self.enforce_due = Some(match self.enforce_due {
+            Some(existing) => existing.max(when),
+            None => when,
+        });
+    }
+
+    fn schedule_unused_enforce(&mut self, when: Instant) {
+        self.unused_enforce_due = Some(match self.unused_enforce_due {
             Some(existing) => existing.max(when),
             None => when,
         });
@@ -516,6 +526,13 @@ impl AudioWorker {
             self.enforce_due = None;
             self.handle_enforce_due();
         }
+        if self
+            .unused_enforce_due
+            .is_some_and(|due| Instant::now() >= due)
+        {
+            self.unused_enforce_due = None;
+            self.handle_unused_enforce_due();
+        }
         if self.save_due.is_some_and(|due| Instant::now() >= due) {
             self.flush_save();
         }
@@ -526,9 +543,7 @@ impl AudioWorker {
     }
 
     fn handle_enforce_due(&mut self) {
-        if let Some(until) = self.suppress_auto_enforce_until
-            && Instant::now() < until
-        {
+        if let Some(until) = self.active_suppress_until() {
             self.schedule_enforce(until + LOCK_FOLLOWUP_BUFFER);
             return;
         }
@@ -539,6 +554,31 @@ impl AudioWorker {
         if snapshot.lock_enabled && self.enforce_locked_roles(&snapshot) {
             self.schedule_trim();
         }
+    }
+
+    fn handle_unused_enforce_due(&mut self) {
+        if let Some(until) = self.active_suppress_until() {
+            self.schedule_unused_enforce(until + LOCK_FOLLOWUP_BUFFER);
+            return;
+        }
+        let mut snapshot = {
+            let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            guard.clone()
+        };
+        if !snapshot.auto_disable_unused_devices {
+            return;
+        }
+        let enforced = self.enforce_unused_devices(&snapshot);
+        if enforced.enabled_any || enforced.needs_reconcile {
+            snapshot = self.refresh_live_state_excluding_pending(&enforced.disabled_ids);
+        } else if !enforced.disabled_ids.is_empty() {
+            snapshot = self.mark_devices_disabled(&enforced.disabled_ids);
+        }
+        if snapshot.lock_enabled {
+            self.enforce_locked_roles(&snapshot);
+        }
+        self.wake.post(WM_APP_REFRESH_TRAY);
+        self.schedule_trim();
     }
 
     fn initialize(&mut self) {
@@ -597,9 +637,13 @@ impl AudioWorker {
         self.suppress_auto_enforce_until = Some(Instant::now() + AUTO_ENFORCE_SUPPRESS_WINDOW);
     }
 
-    fn is_auto_enforce_suppressed(&self) -> bool {
+    fn active_suppress_until(&self) -> Option<Instant> {
         self.suppress_auto_enforce_until
-            .is_some_and(|until| Instant::now() < until)
+            .filter(|&until| Instant::now() < until)
+    }
+
+    fn is_auto_enforce_suppressed(&self) -> bool {
+        self.active_suppress_until().is_some()
     }
 
     fn device_state(&self, device_id: &str) -> Option<DEVICE_STATE> {
@@ -997,7 +1041,8 @@ impl AudioWorker {
     }
 
     fn handle_topology_changed(&mut self) {
-        let was_suppressed = self.is_auto_enforce_suppressed();
+        let suppressed_until = self.active_suppress_until();
+        let was_suppressed = suppressed_until.is_some();
         let prior_state = {
             let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
             guard.clone()
@@ -1006,13 +1051,20 @@ impl AudioWorker {
 
         let mut snapshot = self.refresh_live_state();
 
-        if snapshot.auto_disable_unused_devices && (!was_suppressed || reenabled_locked) {
-            let enforced = self.enforce_unused_devices(&snapshot);
-            if enforced.enabled_any || enforced.needs_reconcile {
-                snapshot = self.refresh_live_state_excluding_pending(&enforced.disabled_ids);
-            } else if !enforced.disabled_ids.is_empty() {
-                snapshot = self.mark_devices_disabled(&enforced.disabled_ids);
+        if snapshot.auto_disable_unused_devices {
+            if !was_suppressed || reenabled_locked || has_disabled_in_use_device(&snapshot) {
+                self.unused_enforce_due = None;
+                let enforced = self.enforce_unused_devices(&snapshot);
+                if enforced.enabled_any || enforced.needs_reconcile {
+                    snapshot = self.refresh_live_state_excluding_pending(&enforced.disabled_ids);
+                } else if !enforced.disabled_ids.is_empty() {
+                    snapshot = self.mark_devices_disabled(&enforced.disabled_ids);
+                }
+            } else if let Some(until) = suppressed_until {
+                self.schedule_unused_enforce(until + LOCK_FOLLOWUP_BUFFER);
             }
+        } else {
+            self.unused_enforce_due = None;
         }
         if snapshot.auto_disable_enhancements {
             self.disable_all_active_enhancements(&snapshot);
@@ -2244,6 +2296,14 @@ fn in_use_device_ids(state: &AppState) -> HashSet<String> {
         .collect()
 }
 
+fn has_disabled_in_use_device(state: &AppState) -> bool {
+    let in_use_ids = in_use_device_ids(state);
+    state
+        .devices
+        .iter()
+        .any(|dev| dev.disabled && in_use_ids.contains(&dev.id))
+}
+
 fn resolve_listen_target_id<'a>(listen: &'a ListenConfig, state: &'a AppState) -> Option<&'a str> {
     if !listen.enabled {
         return None;
@@ -2318,6 +2378,62 @@ mod tests {
         assert!(in_use.contains("out-lg-hdmi"));
         assert!(in_use.contains("in-mv7"));
         assert!(!in_use.contains("in-arctis-mic"));
+    }
+
+    #[test]
+    fn has_disabled_in_use_device_detects_pinned_role_and_listen_target() {
+        let mut state = default_mock_state();
+        state.separate_comms_role = true;
+        state.roles.default_output_id = "out-hd660s2".into();
+        state.roles.comms_output_id = "out-arctis-chat".into();
+        state.roles.default_input_id = "in-mv7".into();
+        state.roles.comms_input_id = "in-mv7".into();
+
+        let reset_all_enabled = |s: &mut AppState| {
+            for dev in &mut s.devices {
+                dev.pinned = dev.id == "out-scarlett";
+                dev.disabled = false;
+                if dev.id == "in-mv7" {
+                    dev.listen = Some(ListenConfig {
+                        enabled: true,
+                        target_device_id: Some("out-lg-hdmi".into()),
+                    });
+                }
+            }
+        };
+        let disable_device = |s: &mut AppState, id: &str| {
+            let dev = s
+                .devices
+                .iter_mut()
+                .find(|d| d.id == id)
+                .unwrap_or_else(|| panic!("expected mock device {id}"));
+            dev.disabled = true;
+        };
+
+        // Only an unused device is disabled -> false.
+        reset_all_enabled(&mut state);
+        disable_device(&mut state, "in-arctis-mic");
+        assert!(!has_disabled_in_use_device(&state));
+
+        // Pinned device disabled -> true.
+        reset_all_enabled(&mut state);
+        disable_device(&mut state, "out-scarlett");
+        assert!(has_disabled_in_use_device(&state));
+
+        // Locked default role device disabled -> true.
+        reset_all_enabled(&mut state);
+        disable_device(&mut state, "out-hd660s2");
+        assert!(has_disabled_in_use_device(&state));
+
+        // Locked comms role device disabled -> true.
+        reset_all_enabled(&mut state);
+        disable_device(&mut state, "out-arctis-chat");
+        assert!(has_disabled_in_use_device(&state));
+
+        // Active listen-target device disabled -> true.
+        reset_all_enabled(&mut state);
+        disable_device(&mut state, "out-lg-hdmi");
+        assert!(has_disabled_in_use_device(&state));
     }
 
     #[test]
@@ -2481,18 +2597,26 @@ mod tests {
         let t1 = now + Duration::from_millis(50);
         let t2 = now + Duration::from_millis(100);
         let t3 = now + Duration::from_millis(250);
-        let t4 = now + Duration::from_secs(3);
+        let t4 = now + Duration::from_millis(420);
+        let t5 = now + Duration::from_secs(3);
 
-        assert_eq!(earliest_deadline([None, None, None, None]), None);
+        assert_eq!(earliest_deadline([None, None, None, None, None]), None);
         assert_eq!(
-            earliest_deadline([None, Some(t2), Some(t3), Some(t4)]),
+            earliest_deadline([None, Some(t2), Some(t4), Some(t3), Some(t5)]),
             Some(t2)
         );
         assert_eq!(
-            earliest_deadline([Some(t1), Some(t2), Some(t3), Some(t4)]),
+            earliest_deadline([Some(t1), Some(t2), Some(t4), Some(t3), Some(t5)]),
             Some(t1)
         );
-        assert_eq!(earliest_deadline([None, None, None, Some(t4)]), Some(t4));
+        assert_eq!(
+            earliest_deadline([None, None, Some(t4), None, Some(t5)]),
+            Some(t4)
+        );
+        assert_eq!(
+            earliest_deadline([None, None, None, None, Some(t5)]),
+            Some(t5)
+        );
     }
 
     #[test]

@@ -6,7 +6,7 @@ use audio_lock_core::ipc::{AppAction, IpcRequest, IpcResponse, QUIT_EVENT_NAME};
 use audio_lock_core::model::{
     AppState, AudioDevice, AudioProfile, DeviceFlow, EnhancementLayer, EnhancementsState,
     LISTEN_TARGET_COMMS_OUTPUT, LISTEN_TARGET_DEFAULT_OUTPUT, ListenConfig, RightClickAction,
-    RoleAssignments, ThemeMode,
+    RoleAssignments, RoleIdentities, ThemeMode, strip_usb_instance_prefix,
 };
 use audio_lock_core::store::{load_state_from, save_state_to};
 use audio_lock_core::update::{
@@ -1643,4 +1643,485 @@ fn reenable_all_enhancements_skips_disabled_devices_and_profile_preserves_spatia
             .previous_spatial_format,
         None
     );
+}
+
+fn live_device_with_subtitle(
+    id: &str,
+    name: &str,
+    subtitle: &str,
+    flow: DeviceFlow,
+) -> AudioDevice {
+    AudioDevice {
+        subtitle: subtitle.to_string(),
+        ..live_device(id, name, flow)
+    }
+}
+
+#[test]
+fn goxlr_unplug_and_replug_same_ids_restores_pins_and_locked_roles() {
+    let goxlr_system = "{0.0.0.00000000}.{10000000-0000-0000-0000-000000000001}";
+    let goxlr_chat = "{0.0.0.00000000}.{10000000-0000-0000-0000-000000000002}";
+    let goxlr_music = "{0.0.0.00000000}.{10000000-0000-0000-0000-000000000003}";
+    let goxlr_mic = "{0.0.1.00000000}.{10000000-0000-0000-0000-000000000004}";
+    let fallback_out = "{0.0.0.00000000}.{99999999-0000-0000-0000-000000000001}";
+    let fallback_in = "{0.0.1.00000000}.{99999999-0000-0000-0000-000000000002}";
+
+    let mut state = AppState::default();
+    state.reconcile_live_devices(
+        vec![
+            live_device_with_subtitle(goxlr_system, "System", "TC-Helicon GoXLR", DeviceFlow::Output),
+            live_device_with_subtitle(goxlr_chat, "Chat", "TC-Helicon GoXLR", DeviceFlow::Output),
+            live_device_with_subtitle(goxlr_music, "Music", "TC-Helicon GoXLR", DeviceFlow::Output),
+            live_device_with_subtitle(fallback_out, "Monitor Speakers", "NVIDIA High Definition Audio", DeviceFlow::Output),
+            live_device_with_subtitle(goxlr_mic, "Broadcast Stream Mix", "TC-Helicon GoXLR", DeviceFlow::Input),
+            live_device_with_subtitle(fallback_in, "Webcam Mic", "USB Camera Audio", DeviceFlow::Input),
+        ],
+        RoleAssignments {
+            default_output_id: goxlr_system.into(),
+            comms_output_id: goxlr_system.into(),
+            default_input_id: goxlr_mic.into(),
+            comms_input_id: goxlr_mic.into(),
+        },
+    );
+
+    for id in [goxlr_system, goxlr_chat, goxlr_music, goxlr_mic] {
+        state.set_device_pinned(id, true);
+    }
+    state.set_auto_disable_unused_devices(true);
+
+    // GoXLR unplugs completely; only fallback endpoints remain.
+    state.reconcile_live_devices(
+        vec![
+            live_device_with_subtitle(fallback_out, "Monitor Speakers", "NVIDIA High Definition Audio", DeviceFlow::Output),
+            live_device_with_subtitle(fallback_in, "Webcam Mic", "USB Camera Audio", DeviceFlow::Input),
+        ],
+        RoleAssignments {
+            default_output_id: fallback_out.into(),
+            comms_output_id: fallback_out.into(),
+            default_input_id: fallback_in.into(),
+            comms_input_id: fallback_in.into(),
+        },
+    );
+
+    assert_eq!(state.roles.default_output_id, goxlr_system);
+    assert_eq!(state.roles.comms_output_id, goxlr_system);
+    assert_eq!(state.roles.default_input_id, goxlr_mic);
+    assert_eq!(state.roles.comms_input_id, goxlr_mic);
+    assert_eq!(state.remembered_devices.len(), 4);
+
+    // GoXLR plugs back in with the same IDs (Windows reports pinned = false).
+    state.reconcile_live_devices(
+        vec![
+            live_device_with_subtitle(fallback_out, "Monitor Speakers", "NVIDIA High Definition Audio", DeviceFlow::Output),
+            live_device_with_subtitle(fallback_in, "Webcam Mic", "USB Camera Audio", DeviceFlow::Input),
+            live_device_with_subtitle(goxlr_system, "System", "TC-Helicon GoXLR", DeviceFlow::Output),
+            live_device_with_subtitle(goxlr_chat, "Chat", "TC-Helicon GoXLR", DeviceFlow::Output),
+            live_device_with_subtitle(goxlr_music, "Music", "TC-Helicon GoXLR", DeviceFlow::Output),
+            live_device_with_subtitle(goxlr_mic, "Broadcast Stream Mix", "TC-Helicon GoXLR", DeviceFlow::Input),
+        ],
+        RoleAssignments {
+            default_output_id: fallback_out.into(),
+            comms_output_id: fallback_out.into(),
+            default_input_id: fallback_in.into(),
+            comms_input_id: fallback_in.into(),
+        },
+    );
+    state.sync_auto_disabled_flags();
+
+    for id in [goxlr_system, goxlr_chat, goxlr_music, goxlr_mic] {
+        let dev = state.device(id).unwrap();
+        assert!(dev.pinned, "expected {id} to stay pinned after replug");
+        assert!(!dev.disabled, "expected pinned {id} to stay enabled under auto-disable");
+    }
+    assert_eq!(state.roles.default_output_id, goxlr_system);
+    assert_eq!(state.roles.comms_output_id, goxlr_system);
+    assert_eq!(state.roles.default_input_id, goxlr_mic);
+    assert_eq!(state.roles.comms_input_id, goxlr_mic);
+    assert!(state.device(fallback_out).unwrap().disabled);
+    assert!(state.device(fallback_in).unwrap().disabled);
+}
+
+#[test]
+fn goxlr_unplug_and_replug_different_usb_port_remaps_pins_roles_and_profiles() {
+    let old_system = "{0.0.0.00000000}.{20000000-0000-0000-0000-000000000001}";
+    let old_chat = "{0.0.0.00000000}.{20000000-0000-0000-0000-000000000002}";
+    let old_music = "{0.0.0.00000000}.{20000000-0000-0000-0000-000000000003}";
+    let old_mic = "{0.0.1.00000000}.{20000000-0000-0000-0000-000000000004}";
+    let old_chat_mic = "{0.0.1.00000000}.{20000000-0000-0000-0000-000000000005}";
+    let fallback_out = "{0.0.0.00000000}.{99999999-0000-0000-0000-000000000011}";
+    let fallback_in = "{0.0.1.00000000}.{99999999-0000-0000-0000-000000000012}";
+
+    let new_system = "{0.0.0.00000000}.{30000000-0000-0000-0000-000000000001}";
+    let new_chat = "{0.0.0.00000000}.{30000000-0000-0000-0000-000000000002}";
+    let new_music = "{0.0.0.00000000}.{30000000-0000-0000-0000-000000000003}";
+    let new_mic = "{0.0.1.00000000}.{30000000-0000-0000-0000-000000000004}";
+    let new_chat_mic = "{0.0.1.00000000}.{30000000-0000-0000-0000-000000000005}";
+    let dolby_guid = "{b53d940c-0102-4033-832d-19a81242006d}";
+
+    let mut state = AppState {
+        separate_comms_role: true,
+        ..AppState::default()
+    };
+    state.reconcile_live_devices(
+        vec![
+            live_device_with_subtitle(old_system, "System", "TC-Helicon GoXLR", DeviceFlow::Output),
+            live_device_with_subtitle(old_chat, "Chat", "TC-Helicon GoXLR", DeviceFlow::Output),
+            live_device_with_subtitle(old_music, "Music", "TC-Helicon GoXLR", DeviceFlow::Output),
+            live_device_with_subtitle(fallback_out, "Speakers", "High Definition Audio Device", DeviceFlow::Output),
+            live_device_with_subtitle(old_mic, "Broadcast Stream Mix", "TC-Helicon GoXLR", DeviceFlow::Input),
+            live_device_with_subtitle(old_chat_mic, "Chat Mic", "TC-Helicon GoXLR", DeviceFlow::Input),
+            live_device_with_subtitle(fallback_in, "Line In", "High Definition Audio Device", DeviceFlow::Input),
+        ],
+        RoleAssignments {
+            default_output_id: old_system.into(),
+            comms_output_id: old_chat.into(),
+            default_input_id: old_mic.into(),
+            comms_input_id: old_chat_mic.into(),
+        },
+    );
+
+    for id in [old_system, old_chat, old_music, old_mic] {
+        state.set_device_pinned(id, true);
+    }
+    state.set_enhancements_disabled(old_music, true);
+    assert!(state.record_previous_spatial_format(old_music, dolby_guid.into()));
+    state.set_listen_enabled(fallback_in, true);
+    state.set_listen_target(fallback_in, Some(old_system.into()));
+
+    let profile_id = state.save_current_as_profile("Stream");
+
+    // Unplug GoXLR completely.
+    let mut live_fallback_in =
+        live_device_with_subtitle(fallback_in, "Line In", "High Definition Audio Device", DeviceFlow::Input);
+    live_fallback_in.listen = Some(ListenConfig {
+        enabled: true,
+        target_device_id: Some(old_system.into()),
+    });
+    state.reconcile_live_devices(
+        vec![
+            live_device_with_subtitle(fallback_out, "Speakers", "High Definition Audio Device", DeviceFlow::Output),
+            live_fallback_in.clone(),
+        ],
+        RoleAssignments {
+            default_output_id: fallback_out.into(),
+            comms_output_id: fallback_out.into(),
+            default_input_id: fallback_in.into(),
+            comms_input_id: fallback_in.into(),
+        },
+    );
+
+    // Replug GoXLR into a different USB port: brand-new GUIDs + "2- TC-Helicon GoXLR" subtitle.
+    state.reconcile_live_devices(
+        vec![
+            live_device_with_subtitle(fallback_out, "Speakers", "High Definition Audio Device", DeviceFlow::Output),
+            live_fallback_in,
+            live_device_with_subtitle(new_system, "System", "2- TC-Helicon GoXLR", DeviceFlow::Output),
+            live_device_with_subtitle(new_chat, "Chat", "2- TC-Helicon GoXLR", DeviceFlow::Output),
+            live_device_with_subtitle(new_music, "Music", "2- TC-Helicon GoXLR", DeviceFlow::Output),
+            live_device_with_subtitle(new_mic, "Broadcast Stream Mix", "2- TC-Helicon GoXLR", DeviceFlow::Input),
+            live_device_with_subtitle(new_chat_mic, "Chat Mic", "2- TC-Helicon GoXLR", DeviceFlow::Input),
+        ],
+        RoleAssignments {
+            default_output_id: fallback_out.into(),
+            comms_output_id: fallback_out.into(),
+            default_input_id: fallback_in.into(),
+            comms_input_id: fallback_in.into(),
+        },
+    );
+
+    // All 4 pins and undo metadata restored on the new GUIDs.
+    for id in [new_system, new_chat, new_music, new_mic] {
+        assert!(state.device(id).unwrap().pinned, "expected {id} to be pinned");
+    }
+    assert!(!state.device(new_chat_mic).unwrap().pinned);
+    let music = state.device(new_music).unwrap();
+    assert!(music.previous_enhancements.is_some());
+    assert_eq!(
+        music.enhancements.previous_spatial_format.as_deref(),
+        Some(dolby_guid)
+    );
+
+    // All 4 locked roles remapped to new GUIDs and identities refreshed.
+    assert_eq!(state.roles.default_output_id, new_system);
+    assert_eq!(state.roles.comms_output_id, new_chat);
+    assert_eq!(state.roles.default_input_id, new_mic);
+    assert_eq!(state.roles.comms_input_id, new_chat_mic);
+    assert_eq!(
+        state.role_identities.default_output.as_ref().unwrap().subtitle,
+        "2- TC-Helicon GoXLR"
+    );
+    assert_eq!(
+        state.role_identities.comms_input.as_ref().unwrap().subtitle,
+        "2- TC-Helicon GoXLR"
+    );
+
+    // Saved profile roles, snapshot device IDs, and listen target remapped to new GUIDs.
+    let profile = state.profiles.iter().find(|p| p.id == profile_id).unwrap();
+    assert_eq!(profile.roles.default_output_id, new_system);
+    assert_eq!(profile.roles.comms_output_id, new_chat);
+    assert_eq!(profile.roles.default_input_id, new_mic);
+    assert_eq!(profile.roles.comms_input_id, new_chat_mic);
+    assert!(profile.device_settings.iter().any(|s| s.device_id == new_system));
+    assert!(profile.device_settings.iter().any(|s| s.device_id == new_chat));
+    assert!(profile.device_settings.iter().any(|s| s.device_id == new_music));
+    assert!(profile.device_settings.iter().any(|s| s.device_id == new_mic));
+    assert!(profile.device_settings.iter().any(|s| s.device_id == new_chat_mic));
+    assert!(!profile.device_settings.iter().any(|s| s.device_id == old_system));
+    let fallback_snap = profile
+        .device_settings
+        .iter()
+        .find(|s| s.device_id == fallback_in)
+        .unwrap();
+    assert_eq!(
+        fallback_snap
+            .listen
+            .as_ref()
+            .and_then(|l| l.target_device_id.as_deref()),
+        Some(new_system)
+    );
+
+    // Live device listen target also remapped from old_system to new_system.
+    assert_eq!(
+        state
+            .device(fallback_in)
+            .unwrap()
+            .listen
+            .as_ref()
+            .and_then(|l| l.target_device_id.as_deref()),
+        Some(new_system)
+    );
+}
+
+#[test]
+fn identity_matching_avoids_false_match_across_same_name_different_subtitle_devices() {
+    assert_eq!(strip_usb_instance_prefix("2- TC-Helicon GoXLR"), "TC-Helicon GoXLR");
+    assert_eq!(
+        strip_usb_instance_prefix("10- High Definition Audio Device"),
+        "High Definition Audio Device"
+    );
+    assert_eq!(strip_usb_instance_prefix("TC-Helicon GoXLR"), "TC-Helicon GoXLR");
+    assert_eq!(strip_usb_instance_prefix("2i2"), "2i2");
+    assert_eq!(strip_usb_instance_prefix("2-Channel USB Audio"), "2-Channel USB Audio");
+
+    let scarlett_old = "{0.0.0.00000000}.{40000000-0000-0000-0000-000000000001}";
+    let scarlett_new = "{0.0.0.00000000}.{40000000-0000-0000-0000-000000000002}";
+    let hda_speakers = "{0.0.0.00000000}.{40000000-0000-0000-0000-000000000099}";
+
+    let mut state = AppState::default();
+    state.reconcile_live_devices(
+        vec![live_device_with_subtitle(
+            scarlett_old,
+            "Speakers",
+            "Scarlett Solo 4th Gen",
+            DeviceFlow::Output,
+        )],
+        RoleAssignments {
+            default_output_id: scarlett_old.into(),
+            comms_output_id: scarlett_old.into(),
+            ..RoleAssignments::default()
+        },
+    );
+    state.set_device_pinned(scarlett_old, true);
+
+    // Unplug Scarlett; another "Speakers" device with a different subtitle is present.
+    state.reconcile_live_devices(
+        vec![live_device_with_subtitle(
+            hda_speakers,
+            "Speakers",
+            "2- High Definition Audio Device",
+            DeviceFlow::Output,
+        )],
+        RoleAssignments {
+            default_output_id: hda_speakers.into(),
+            comms_output_id: hda_speakers.into(),
+            ..RoleAssignments::default()
+        },
+    );
+
+    assert!(!state.device(hda_speakers).unwrap().pinned);
+    assert_eq!(state.roles.default_output_id, scarlett_old);
+    assert_eq!(state.roles.comms_output_id, scarlett_old);
+
+    // Scarlett returns on a different USB port as "2- Scarlett Solo 4th Gen" -> matches cleanly.
+    state.reconcile_live_devices(
+        vec![
+            live_device_with_subtitle(
+                hda_speakers,
+                "Speakers",
+                "2- High Definition Audio Device",
+                DeviceFlow::Output,
+            ),
+            live_device_with_subtitle(
+                scarlett_new,
+                "Speakers",
+                "2- Scarlett Solo 4th Gen",
+                DeviceFlow::Output,
+            ),
+        ],
+        RoleAssignments {
+            default_output_id: hda_speakers.into(),
+            comms_output_id: hda_speakers.into(),
+            ..RoleAssignments::default()
+        },
+    );
+
+    assert!(!state.device(hda_speakers).unwrap().pinned);
+    assert!(state.device(scarlett_new).unwrap().pinned);
+    assert_eq!(state.roles.default_output_id, scarlett_new);
+    assert_eq!(state.roles.comms_output_id, scarlett_new);
+}
+
+#[test]
+fn explicit_unpin_and_explicit_role_switch_persist_across_unplug_and_replug() {
+    let goxlr_sys_old = "{0.0.0.00000000}.{50000000-0000-0000-0000-000000000001}";
+    let goxlr_chat_old = "{0.0.0.00000000}.{50000000-0000-0000-0000-000000000002}";
+    let goxlr_sys_new = "{0.0.0.00000000}.{50000000-0000-0000-0000-000000000011}";
+    let goxlr_chat_new = "{0.0.0.00000000}.{50000000-0000-0000-0000-000000000012}";
+    let speakers = "{0.0.0.00000000}.{50000000-0000-0000-0000-000000000099}";
+
+    let mut state = AppState::default();
+    state.reconcile_live_devices(
+        vec![
+            live_device_with_subtitle(goxlr_sys_old, "System", "TC-Helicon GoXLR", DeviceFlow::Output),
+            live_device_with_subtitle(goxlr_chat_old, "Chat", "TC-Helicon GoXLR", DeviceFlow::Output),
+            live_device_with_subtitle(speakers, "Speakers", "Realtek High Definition Audio", DeviceFlow::Output),
+        ],
+        RoleAssignments {
+            default_output_id: goxlr_sys_old.into(),
+            comms_output_id: goxlr_sys_old.into(),
+            ..RoleAssignments::default()
+        },
+    );
+
+    state.set_device_pinned(goxlr_sys_old, true);
+    state.set_device_pinned(goxlr_chat_old, true);
+    // Explicitly unpin Chat while plugged in -> clears its remembered pin immediately.
+    state.toggle_device_pin(goxlr_chat_old);
+    assert!(!state.device(goxlr_chat_old).unwrap().pinned);
+    assert!(!state.remembered_devices.iter().any(|m| m.id == goxlr_chat_old));
+
+    // Unplug GoXLR.
+    state.reconcile_live_devices(
+        vec![live_device_with_subtitle(
+            speakers,
+            "Speakers",
+            "Realtek High Definition Audio",
+            DeviceFlow::Output,
+        )],
+        RoleAssignments {
+            default_output_id: speakers.into(),
+            comms_output_id: speakers.into(),
+            ..RoleAssignments::default()
+        },
+    );
+
+    // While GoXLR is unplugged, user explicitly switches Default Output to Speakers.
+    state.set_default(DeviceFlow::Output, speakers);
+    assert_eq!(state.roles.default_output_id, speakers);
+    assert_eq!(
+        state.role_identities.default_output.as_ref().unwrap().subtitle,
+        "Realtek High Definition Audio"
+    );
+
+    // GoXLR plugs back in with brand-new GUIDs and "2- TC-Helicon GoXLR":
+    // - GoXLR System's pin IS restored
+    // - GoXLR Chat stays unpinned
+    // - Default Output stays locked to Speakers (GoXLR does not hijack the new lock)
+    state.reconcile_live_devices(
+        vec![
+            live_device_with_subtitle(speakers, "Speakers", "Realtek High Definition Audio", DeviceFlow::Output),
+            live_device_with_subtitle(goxlr_sys_new, "System", "2- TC-Helicon GoXLR", DeviceFlow::Output),
+            live_device_with_subtitle(goxlr_chat_new, "Chat", "2- TC-Helicon GoXLR", DeviceFlow::Output),
+        ],
+        RoleAssignments {
+            default_output_id: goxlr_sys_new.into(),
+            comms_output_id: goxlr_sys_new.into(),
+            ..RoleAssignments::default()
+        },
+    );
+
+    assert!(state.device(goxlr_sys_new).unwrap().pinned);
+    assert!(!state.device(goxlr_chat_new).unwrap().pinned);
+    assert_eq!(state.roles.default_output_id, speakers);
+    assert_eq!(state.roles.comms_output_id, speakers);
+}
+
+#[test]
+fn legacy_v010_state_json_deserializes_and_seeds_identity_memory_on_first_reconcile() {
+    let old_sys = "{0.0.0.00000000}.{60000000-0000-0000-0000-000000000001}";
+    let old_chat = "{0.0.0.00000000}.{60000000-0000-0000-0000-000000000002}";
+    let new_sys = "{0.0.0.00000000}.{60000000-0000-0000-0000-000000000011}";
+    let new_chat = "{0.0.0.00000000}.{60000000-0000-0000-0000-000000000012}";
+    let speakers = "{0.0.0.00000000}.{60000000-0000-0000-0000-000000000099}";
+
+    let mut sys_dev = live_device_with_subtitle(old_sys, "System", "TC-Helicon GoXLR", DeviceFlow::Output);
+    sys_dev.pinned = true;
+    let mut chat_dev = live_device_with_subtitle(old_chat, "Chat", "TC-Helicon GoXLR", DeviceFlow::Output);
+    chat_dev.pinned = true;
+
+    let legacy_source = AppState {
+        roles: RoleAssignments {
+            default_output_id: old_sys.into(),
+            comms_output_id: old_sys.into(),
+            ..RoleAssignments::default()
+        },
+        devices: vec![
+            sys_dev,
+            chat_dev,
+            live_device_with_subtitle(speakers, "Speakers", "Realtek Audio", DeviceFlow::Output),
+        ],
+        ..AppState::default()
+    };
+
+    // Strip the new fields to simulate an existing v0.1.0 state.json on disk.
+    let mut value = serde_json::to_value(&legacy_source).unwrap();
+    let obj = value.as_object_mut().unwrap();
+    obj.remove("role_identities");
+    obj.remove("remembered_devices");
+    let legacy_json = serde_json::to_string(&value).unwrap();
+
+    let mut loaded: AppState = serde_json::from_str(&legacy_json).unwrap();
+    assert_eq!(loaded.role_identities, RoleIdentities::default());
+    assert!(loaded.remembered_devices.is_empty());
+
+    // First reconcile happens while GoXLR is already unplugged -> must auto-seed from legacy devices!
+    loaded.reconcile_live_devices(
+        vec![live_device_with_subtitle(
+            speakers,
+            "Speakers",
+            "Realtek Audio",
+            DeviceFlow::Output,
+        )],
+        RoleAssignments {
+            default_output_id: speakers.into(),
+            comms_output_id: speakers.into(),
+            ..RoleAssignments::default()
+        },
+    );
+
+    assert_eq!(loaded.remembered_devices.len(), 2);
+    assert_eq!(
+        loaded.role_identities.default_output.as_ref().unwrap().name,
+        "System"
+    );
+    assert_eq!(loaded.roles.default_output_id, old_sys);
+
+    // GoXLR plugs back in on a different port -> both pins and locked role are restored.
+    loaded.reconcile_live_devices(
+        vec![
+            live_device_with_subtitle(speakers, "Speakers", "Realtek Audio", DeviceFlow::Output),
+            live_device_with_subtitle(new_sys, "System", "2- TC-Helicon GoXLR", DeviceFlow::Output),
+            live_device_with_subtitle(new_chat, "Chat", "2- TC-Helicon GoXLR", DeviceFlow::Output),
+        ],
+        RoleAssignments {
+            default_output_id: speakers.into(),
+            comms_output_id: speakers.into(),
+            ..RoleAssignments::default()
+        },
+    );
+
+    assert!(loaded.device(new_sys).unwrap().pinned);
+    assert!(loaded.device(new_chat).unwrap().pinned);
+    assert_eq!(loaded.roles.default_output_id, new_sys);
+    assert_eq!(loaded.roles.comms_output_id, new_sys);
 }

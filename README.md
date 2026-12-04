@@ -84,7 +84,7 @@ Per-user installer (`%LOCALAPPDATA%\Programs\DefaultAudioLock`). No Admin rights
 
 ## Building from Source & Releasing
 
-Requires Rust 1.85+ (stable toolchain, `x86_64-pc-windows-msvc`).
+Requires Rust 1.88+ (stable toolchain, `x86_64-pc-windows-msvc`).
 
 ### Unsigned Local Test Build
 
